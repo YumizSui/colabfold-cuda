@@ -43,6 +43,7 @@ search). See the [top README](../README.md#what-you-need).
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
+For Boltz-2 binding affinity from a protein and one ligand, see [`--affinity=`](affinity/README.md).
 
 ## Input
 
