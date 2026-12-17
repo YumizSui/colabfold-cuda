@@ -133,7 +133,7 @@ struct Net {
     int n, rows;
     float *z,*x,*a,*b,*d,*e,*f,*g,*lig,*xyz;
     string prefix;
-    Net(const string& path,int count) : n(count),rows(n*n) {
+    explicit Net(const string& path) {
         std::ifstream file(path,std::ios::binary);
         string line,key;
         if (!std::getline(file,line) || line!="B2AF1") throw std::runtime_error("invalid weight file");
@@ -148,8 +148,13 @@ struct Net {
             check(cudaMemcpy(weights[key].allocate(len),data.data(),len*4,cudaMemcpyHostToDevice));
             sizes[key]=len;
         }
+        storage.allocate(13*256*256*C+4*256);
+    }
+    void resize(int count) {
+        if (count<2 || count>256) throw std::runtime_error("invalid pocket size");
+        n=count; rows=n*n;
         int m=rows*C;
-        z=storage.allocate(13*m+4*n);
+        z=storage.p;
         x=z+m; a=x+2*m; b=a+4*m; d=b+4*m; e=d+m;
         f=a+m; g=b+m; lig=e+m; xyz=lig+n;
     }
@@ -247,7 +252,11 @@ struct Net {
 void boltzAffinity(const string& path,const string& output,const float* pair,const float* target,
                    const std::vector<float>& xyz,const std::vector<int>& ligand,int sample,double iptm,bool dump) {
     int n=ligand.size();
-    Net net(path,n);
+    // One checkpoint per process. The server handles one fold at a time.
+    static const string checkpoint=path;
+    if (path!=checkpoint) throw std::runtime_error("restart the server to change affinity weights");
+    static Net net(path);
+    net.resize(n);
     std::vector<float> flags(ligand.begin(),ligand.end());
     check(cudaMemcpy(net.lig,flags.data(),4*n,cudaMemcpyHostToDevice));
     check(cudaMemcpy(net.xyz,xyz.data(),12*n,cudaMemcpyHostToDevice));

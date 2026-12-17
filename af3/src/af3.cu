@@ -1403,7 +1403,12 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string msaDraw0 = MSA_DRAW;
+    const std::string residentHead = affinityFile;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
+      affinityFile.clear();
+      affinityCenters.clear();
+      affinityDump = false;
+      bool fullAffinity = false;
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
@@ -1427,6 +1432,9 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
+        else if (f == "--b2-centers" && !residentHead.empty()) fullAffinity = true;
+        else if (f == "--b2-score" && !residentHead.empty()) affinityFile = residentHead;
+        else if (f == "--b2-dump" && !residentHead.empty()) affinityDump = true;
         else if (f == "--fold") {}
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == fast) {
@@ -1442,6 +1450,8 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
+      if ((fullAffinity && !affinityFile.empty()) || (affinityDump && affinityFile.empty())) return 1;
+      if (fullAffinity) affinityCenters = out + ".centers.tsv";
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
@@ -1490,7 +1500,7 @@ static int runPort(int argc, char** argv, const std::string& centers) {
   argc = keep;
   argv[argc] = nullptr;
   if (!affinityFile.empty()) for (int i = 1; i < argc; ++i) {
-    if (!strncmp(argv[i], "--batch", 7) || !strncmp(argv[i], "--serve", 7) ||
+    if (!strncmp(argv[i], "--batch", 7) || !strncmp(argv[i], "--server=", 9) ||
         !strncmp(argv[i], "--gpus", 6) || !strncmp(argv[i], "--embeddings-only", 17)) {
       fprintf(stderr, "Affinity requires a single job on one GPU\n"); return 1;
     }

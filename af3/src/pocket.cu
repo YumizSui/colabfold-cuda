@@ -28,6 +28,7 @@ string cropMsa(const string& msa,const string& seq,const vector<int>& pos) {
   istringstream input(msa);
   string line, row, output;
   int rows=0;
+  const bool validateOnly=pos.empty();
   auto finish=[&]() {
     require(!row.empty(),"empty A3M row");
     vector<string> col;
@@ -35,11 +36,11 @@ string cropMsa(const string& msa,const string& seq,const vector<int>& pos) {
     for (char a: row) {
       if (a>='a' && a<='z') { insert+=a; continue; }
       require((a>='A' && a<='Z') || a=='-', "unsupported A3M character");
-      aligned+=a; col.push_back(insert+a); insert.clear();
+      aligned+=a; if (!validateOnly) col.push_back(insert+a); insert.clear();
     }
     require(aligned.size()==seq.size() && (rows || aligned==seq),"A3M query or width mismatch");
     for (int p:pos) output+=col.at(p-1);
-    output+="\n"; ++rows; row.clear();
+    if (!validateOnly) output+="\n"; ++rows; row.clear();
   };
   bool started=false;
   while (getline(input,line)) {
@@ -47,7 +48,7 @@ string cropMsa(const string& msa,const string& seq,const vector<int>& pos) {
     if (line.empty()) continue;
     if (line[0]=='>') {
       if (started) finish();
-      started=true; output+=line+"\n";
+      started=true; if (!validateOnly) output+=line+"\n";
     } else { require(started,"expected inline A3M"); row+=line; }
   }
   require(started,"missing A3M headers"); finish();
@@ -87,7 +88,7 @@ Request validate(Json job) {
         require(!seq.empty() && seq.size()<=9999 && seq.find_first_not_of("ACDEFGHIKLMNPQRSTVWY")==string::npos,
                 "expected 1..9999 standard protein residues");
         string msa=body.get("unpairedMsa")?j::string(body.get("unpairedMsa"),"unpairedMsa"):"";
-        cropMsa(msa,seq,{1});
+        cropMsa(msa,seq,{});
         r.proteins.push_back({key,seq,msa});
       } else {
         j::keys(body,{"id","description","smiles","ccdCodes"},"ligand");
@@ -202,7 +203,7 @@ void run(Port port,vector<string> args,const string& centers) {
 int launch(int argc,char** argv,Port port) {
   map<string,string> args;
   set<string> flags={"--fast","--exact","--affinity-dump"};
-  set<string> options={"--job","--model","--out","--affinity","--seed","--weights-dir",
+  set<string> options={"--server","--serve","--job","--model","--out","--affinity","--seed","--weights-dir",
                        "--samples","--steps","--recycles","--structure-steps","--structure-recycles"};
   for (int i=1;i<argc;++i) {
     string a=argv[i]; auto eq=a.find('='); string k=a.substr(0,eq);
@@ -210,6 +211,16 @@ int launch(int argc,char** argv,Port port) {
     if (eq==string::npos) require(flags.count(k),"unsupported option or missing value "+k);
     else require(options.count(k) && eq+1<a.size(),"unsupported or empty option "+k);
     args[k]=eq==string::npos?"":a.substr(eq+1);
+  }
+  for (const auto& kv:args) require(kv.second.find_first_of("\r\n")==string::npos,"newline in option");
+  if (args.count("--serve")) {
+    require(args["--model"]=="boltz2" && args.count("--affinity"),"affinity server needs --model=boltz2 and --affinity=FILE");
+    for (auto& kv:args) require(kv.first=="--serve" || kv.first=="--model" || kv.first=="--affinity" ||
+      kv.first=="--fast" || kv.first=="--exact" || kv.first=="--weights-dir","unsupported server option "+kv.first);
+    ifstream input(args["--affinity"],ios::binary);
+    string header; getline(input,header);
+    require(header=="B2AF1","invalid affinity weights");
+    return port(argc,argv,"");
   }
   require(args["--model"]=="boltz2" && args.count("--job") && args.count("--out") && args.count("--affinity"),
           "use --model=boltz2 --job=FILE.json --out=FILE.cif --affinity=WEIGHTS");
@@ -222,26 +233,31 @@ int launch(int argc,char** argv,Port port) {
   string out=args["--out"], side=out+".affinity.json", centers=out+".centers.tsv";
   require(fs::path(out).extension()==".cif","affinity requires .cif output");
   require(!fs::exists(side) && !fs::exists(out),"choose a fresh output path");
+  bool served=args.count("--server")!=0;
+  if (served) require(args["--affinity"]=="resident","use --affinity=resident with --server");
+  else {
   ifstream weights(args["--affinity"],ios::binary);
   string magic; getline(weights,magic);
   require(magic=="B2AF1","invalid affinity weights");
+  }
   auto request=validate(j::json(j::read(args["--job"])));
   vector<string> base={argv[0],"--model=boltz2"};
-  for (auto k:{"--seed","--weights-dir"}) if (args.count(k)) base.push_back(string(k)+"="+args[k]);
+  for (auto k:{"--seed","--weights-dir","--server"}) if (args.count(k)) base.push_back(string(k)+"="+args[k]);
   base.push_back(args.count("--exact")?"--exact":"--fast");
   auto option=[&](string k,string def) { return args.count(k)?args[k]:def; };
   auto full=base;
   full.insert(full.end(),{"--job="+args["--job"],"--out="+out,"--samples=1",
               "--steps="+option("--structure-steps","200"),"--recycles="+option("--structure-recycles","3")});
+  if (served) full.push_back("--b2-centers");
   run(port,full,centers);
   auto job=crop(request,j::read(centers));
   string path=out+".pocket.json", folded=out+".pocket.cif";
   j::write(path,j::dump(job));
   auto head=base;
-  head.insert(head.end(),{"--job="+path,"--out="+folded,"--affinity="+args["--affinity"],
+  head.insert(head.end(),{"--job="+path,"--out="+folded,served?string("--b2-score"):"--affinity="+args["--affinity"],
               "--steps="+option("--steps","200"),"--samples="+option("--samples","5"),
               "--recycles="+option("--recycles","5")});
-  if (args.count("--affinity-dump")) head.push_back("--affinity-dump");
+  if (args.count("--affinity-dump")) head.push_back(served?"--b2-dump":"--affinity-dump");
   run(port,head,"");
   string result=folded+".affinity.json";
   if (args.count("--affinity-dump")) fs::rename(result+".inputs",side+".inputs");
