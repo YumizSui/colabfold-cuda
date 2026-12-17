@@ -1,3 +1,4 @@
+#include <fstream>
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
@@ -22,6 +23,21 @@
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
+#include "affinity.cuh"
+
+static std::string affinityFile;
+static std::string affinityCenters;
+int affinityPipeline(int, char**, int (*)(int,char**,const std::string&));
+static bool affinityDump = false;
+
+// The trunk sees the MSA. The affinity embedder sees the query alone.
+__global__ void affinityQuery(float* dst, const float* src, const float* profile,
+                              const float* deletion, const int* aa, const float* weights) {
+  int i = blockIdx.x, c = threadIdx.x;
+  float delta = weights[aa[i] * 384 + c] - deletion[i] * weights[31 * 384 + c];
+  for (int k = 0; k < 31; ++k) delta -= profile[i * 31 + k] * weights[k * 384 + c];
+  dst[i * 384 + c] = src[i * 384 + c] + delta;
+}
 
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
@@ -326,6 +342,34 @@ static int foldMain(int argc, char** argv) {
   } else {
     seedList.push_back(seed);
   }
+  std::vector<int> ligandFlags;
+  if (!affinityFile.empty()) {
+    int n = (int)M.meta("batch.tokens");
+    if (family != "boltz2" || seedList.size() != 1 || n < 2 || n > 256 ||
+        !M.has("batch.isLigand") || out == "/dev/null") {
+      fprintf(stderr, "Affinity needs boltz2, one seed, a ligand, <=256 tokens and a file output (family=%s)\n", family.c_str());
+      return 1;
+    }
+    int chains[2] = {-1,-1}, proteins = 0;
+    for (int i = 0; i < n; ++i) {
+      int l = !!M.i("batch.isLigand")[i], id = M.i("batch.asymId")[i];
+      if ((l && chains[l] >= 0 && chains[l] != id) || !M.f("batch.seqMask")[i] ||
+          (M.has("batch.isDna") && M.i("batch.isDna")[i]) ||
+          (M.has("batch.isRna") && M.i("batch.isRna")[i]) ||
+          (M.has("batch.isModified") && M.i("batch.isModified")[i] && !l)) {
+        fprintf(stderr, "Affinity supports standard proteins and exactly one ligand\n"); return 1;
+      }
+      proteins += !l;
+      chains[l] = id;
+      ligandFlags.push_back(l);
+    }
+    if (chains[0] < 0 || chains[1] < 0 || chains[0] == chains[1]) {
+      fprintf(stderr, "Missing protein or ligand chain\n"); return 1;
+    }
+    size_t atoms = 0;
+    for (size_t i=0; i<M.len("batch.predDenseAtomMask"); ++i) atoms += M.f("batch.predDenseAtomMask")[i] > 0;
+    if (proteins > 200 || atoms > 2048) { fprintf(stderr, "Affinity crop required (>200 protein tokens or >2048 atoms)\n"); return 1; }
+  }
   if (embeddingsOnly && seedList.size() != 1) {
     fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1;
   }
@@ -444,7 +488,10 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower\n");
     return 1;
   }
-  float* tfDev = buildTargetFeat(savePlm ? out : "");
+  if (!affinityFile.empty() && lenW("targetFeat.encoder.targetFeatSum.method") < 5 * 384) {
+    fprintf(stderr, "Missing Boltz OTHER method embedding\n"); return 1;
+  }
+  float* tfDev = buildTargetFeat(savePlm ? out : "", affinityFile.empty() ? 1 : 4);
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
   check("target_feat", tfDev, (size_t)tokens * tfWidth, "oracle.trunk.stages.target_feat");
@@ -889,6 +936,9 @@ static int foldMain(int argc, char** argv) {
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
+    double affBest = -1;
+    int affSample = -1;
+    std::vector<float> affBeta;
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
@@ -1208,6 +1258,27 @@ static int foldMain(int argc, char** argv) {
         releaseConcatCopies(); memReport("confidence");
         }
       }
+      if (!affinityFile.empty()) {
+        if (std::isfinite(ck.iptm) && ck.iptm > affBest) {
+          affBest = ck.iptm; affSample = sk; affBeta = beta;
+        }
+        if (c0 + k + 1 == runs.size()) {
+          if (affSample < 0 || TRUNK_PAIR16 || !t.pair || t.F != 384 || t.C != 128 ||
+              shortPair((size_t)t.n * t.n, t.C)) {
+            fprintf(stderr, "Affinity needs finite ipTM and an intact FP32 trunk pair; try --exact\n"); return 1;
+          }
+          float* query = scratch<float>("aff.query", (size_t)t.n * 384);
+          affinityQuery<<<t.n, 384, 0, STREAM>>>(query, t.targetFeat, Fdev("batch.profile"),
+            Fdev("batch.deletionMean"), Idev("batch.aatype"), W("targetFeat.encoder.targetFeatSum.msaProfile"));
+          CK(cudaStreamSynchronize(STREAM));
+          try {
+            boltzAffinity(affinityFile, out + ".affinity.json", t.pair, query,
+                          affBeta, ligandFlags, affSample, affBest, affinityDump);
+          } catch (const std::exception& e) {
+            fprintf(stderr, "Affinity: %s\n", e.what()); return 1;
+          }
+        }
+      }
       confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
@@ -1266,6 +1337,30 @@ static int foldMain(int argc, char** argv) {
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
+    if (!affinityCenters.empty()) {
+      std::ofstream centers(affinityCenters);
+      centers.precision(9);
+      const auto* names = M.i("batch.refAtomNameChars");
+      const auto* lig = M.i("batch.isLigand");
+      for (int i=0; i<t.n; ++i) {
+        int count=0, slot=-1;
+        for (int j=0; j<dense; ++j) {
+          int pos=i*dense+j;
+          if (!mask[pos]) continue;
+          ++count;
+          std::string name;
+          for (int k=0;k<4;++k) if (names[pos*4+k]>0) name+=char(names[pos*4+k]+32);
+          if (lig[i] || name=="CA") slot=pos;
+        }
+        if (slot<0 || (lig[i] && count!=1)) {
+          fprintf(stderr,"Unsupported affinity token at position %d (missing CA or non-atomic ligand)\n",i); return 1;
+        }
+        centers<<lig[i]<<" "<<M.i("batch.asymId")[i]<<" "<<M.i("batch.residueIndex")[i]<<" "<<count
+               <<" "<<x[slot*3]<<" "<<x[slot*3+1]<<" "<<x[slot*3+2]<<"\n";
+      }
+      centers.close();
+      if (!centers) { fprintf(stderr,"Cannot save affinity centers\n"); return 1; }
+    }
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
@@ -1382,7 +1477,24 @@ static int foldMain(int argc, char** argv) {
 // `af3 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
-int main(int argc, char** argv) {
+static int runPort(int argc, char** argv, const std::string& centers) {
+  affinityCenters = centers;
+  int keep = 1;
+  for (int i = 1; i < argc; ++i) {
+    if (!strncmp(argv[i], "--affinity=", 11)) {
+      affinityFile = argv[i] + 11;
+      if (affinityFile.empty()) { fprintf(stderr, "Missing affinity weights\n"); return 1; }
+    } else if (!strcmp(argv[i], "--affinity-dump")) affinityDump = true;
+    else argv[keep++] = argv[i];
+  }
+  argc = keep;
+  argv[argc] = nullptr;
+  if (!affinityFile.empty()) for (int i = 1; i < argc; ++i) {
+    if (!strncmp(argv[i], "--batch", 7) || !strncmp(argv[i], "--serve", 7) ||
+        !strncmp(argv[i], "--gpus", 6) || !strncmp(argv[i], "--embeddings-only", 17)) {
+      fprintf(stderr, "Affinity requires a single job on one GPU\n"); return 1;
+    }
+  }
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
@@ -1399,4 +1511,11 @@ int main(int argc, char** argv) {
   lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
+}
+
+
+int main(int argc, char** argv) {
+  for (int i=1; i<argc; ++i)
+    if (!strncmp(argv[i],"--affinity",10)) return affinityPipeline(argc,argv,runPort);
+  return runPort(argc,argv,"");
 }

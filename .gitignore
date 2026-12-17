@@ -41,3 +41,7 @@ omm/omm-relax
 # MSA Pairformer's exported weights (dev/tools/export_msap.py), and the training quick start's directories
 /weights/
 /work/
+
+# Local affinity exports and feature dumps
+/head.bin
+*.affinity.json.inputs
