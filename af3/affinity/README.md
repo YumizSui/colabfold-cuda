@@ -50,6 +50,10 @@ Use the same precision on both sides and a fresh output per job. Restart to chan
   --job=fixtures/af3-jobs/streptavidin_biotin_smiles.json --out=served.cif --seed=42
 ```
 
+On one H100 per target, the resident server took 2.70 s per complex against 19.58 s for
+Boltz 2.2.1 (7.25x). See the [8,000-complex screen](../../bench/affinity/RESULTS.md)
+for timing and enrichment.
+
 ## Output
 
 For `--out=complex.cif`:
